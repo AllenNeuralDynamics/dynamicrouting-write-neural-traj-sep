@@ -71,7 +71,7 @@ class SpikeSettings:
     bin_size_s: float = 0.001
     intervals_table: str = 'trials'
     align_to_col: str = 'stim_start_time'
-    default_qc_only: bool = True
+    is_qc_pass_only: bool = True
     as_spike_count: bool = False
     as_binarized_array: bool = True
     spike_col: str = 'binarized_spike_times'
@@ -221,7 +221,7 @@ def load_source_tables():
     trials = dr_datacube.get_lf('trials').collect()
     performance = dr_datacube.get_lf('performance').collect()
     units = dr_datacube.get_lf('unit_metrics').select(
-        'session_id', 'unit_id', 'structure', 'default_qc', 'obs_intervals',
+        'session_id', 'unit_id', 'structure', 'is_qc_pass', 'obs_intervals',
     ).collect()
     return trials, performance, units
 
@@ -343,7 +343,7 @@ def ensure_spike_cache(settings: SpikeSettings, trials: pl.DataFrame, units: pl.
     cache_dir = UPath(cache_dir)
     if input_dir_name and (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', input_dir_name)):
         raise ValueError('input_dir_name must be a single cache directory name')
-    units = units.filter(pl.col('default_qc')) if settings.default_qc_only else units
+    units = units.filter(pl.col('is_qc_pass')) if settings.is_qc_pass_only else units
     units = units.with_columns(pl.col('structure').replace(AREA_ALIASES))
     units = units.drop_nulls(['structure']).join(trials.select('session_id').unique(), on='session_id', how='semi')
     if units.select('unit_id').is_duplicated().any():
