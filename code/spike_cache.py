@@ -9,6 +9,7 @@ import json
 import logging
 import multiprocessing
 from pathlib import Path
+from typing import Literal
 import re
 import shutil
 import tempfile
@@ -75,8 +76,11 @@ class SpikeSettings:
     as_spike_count: bool = False
     as_binarized_array: bool = True
     spike_col: str = 'binarized_spike_times'
+    session_type: Literal['brainwide', 'naive'] = 'brainwide'
 
     def __post_init__(self):
+        if self.session_type not in ('brainwide', 'naive'):
+            raise ValueError(f'Unsupported session_type: {self.session_type!r}')
         object.__setattr__(self, 'datacube_version', normalize_version(self.datacube_version))
         values = (self.pre, self.post, self.bin_size_s)
         if not all(np.isfinite(values)) or self.pre < 0 or self.post <= 0 or self.bin_size_s <= 0:
@@ -95,7 +99,14 @@ class SpikeSettings:
 
     @property
     def cache_name(self):
-        return f'{self.datacube_version}_spikes_{digest(asdict(self))[:12]}'
+        return f'{self.datacube_version}_spikes_{digest(self.cache_identity())[:12]}'
+
+    def cache_identity(self):
+        # Keep existing brainwide cache names and fingerprints reusable.
+        identity = asdict(self)
+        if self.session_type == 'brainwide':
+            identity.pop('session_type')
+        return identity
 
 
 def digest(value) -> str:
@@ -140,7 +151,7 @@ def _write_json(path: UPath, value):
 
 def _fingerprint(settings, units, trials):
     return digest({
-        'builder_version': 1, 'settings': asdict(settings),
+        'builder_version': 1, 'settings': settings.cache_identity(),
         'units': units.select('session_id', 'unit_id', 'obs_intervals').sort('session_id', 'unit_id').rows(),
         'trials': trials.select('session_id', 'trial_index', 'stim_start_time')
         .sort('session_id', 'trial_index').rows(),
@@ -212,15 +223,16 @@ def observed_windows(intervals, starts, settings):
                   & (starts[:, None] + settings.post <= intervals[:, 1]), axis=1)
 
 
-def load_source_tables():
+def load_source_tables(session_type: Literal['brainwide', 'naive'] = 'brainwide'):
     """Use one release for trials, performance, unit QC, and subsequent spikes.
 
-    Caller holds dr_datacube.config.override. Its default published session
-    selection preserves the existing behavior-passing brainwide cohort.
+    Caller holds dr_datacube.config.override. The published behavior filter
+    requires discrimination for brainwide sessions and engagement for naive ones.
     """
-    trials = dr_datacube.get_lf('trials').collect()
-    performance = dr_datacube.get_lf('performance').collect()
-    units = dr_datacube.get_lf('unit_metrics').select(
+    selection = dict(session_type=session_type, with_behavior_filter=True)
+    trials = dr_datacube.get_lf('trials', **selection).collect()
+    performance = dr_datacube.get_lf('performance', **selection).collect()
+    units = dr_datacube.get_lf('unit_metrics', **selection).select(
         'session_id', 'unit_id', 'structure', 'is_qc_pass', 'obs_intervals',
     ).collect()
     return trials, performance, units
@@ -266,7 +278,8 @@ def _build_session(job: SessionJob, settings, root_uri, storage_options, datacub
     with dr_datacube.config.override(**datacube_config):
         logger.info('Binning %s: %d units, %d trials', job.session_id, len(job.units), len(job.trials))
         # dr-datacube uses spike-inclusive parquet where available, otherwise NWB.
-        spikes = (dr_datacube.get_lf('units', session_id=job.session_id)
+        spikes = (dr_datacube.get_lf('units', session_id=job.session_id,
+                                   session_type=settings.session_type, with_behavior_filter=True)
                   .filter(pl.col('unit_id').is_in(job.units['unit_id'].to_list()))
                   .select('session_id', 'unit_id', 'spike_times').collect())
         if (spikes['unit_id'].n_unique() != len(job.units) or len(spikes) != len(job.units)
@@ -370,7 +383,9 @@ def ensure_spike_cache(settings: SpikeSettings, trials: pl.DataFrame, units: pl.
     if not input_dir_name and cache_dir.exists():
         for metadata_path in sorted(cache_dir.glob('*.json')):
             metadata = json.loads(metadata_path.read_text())
-            if metadata.get('builder_version') or any(metadata.get(k) != v for k, v in asdict(settings).items()):
+            if (metadata.get('builder_version')
+                    or metadata.get('session_type', 'brainwide') != settings.session_type
+                    or any(metadata.get(k) != v for k, v in settings.cache_identity().items())):
                 continue
             candidate = cache_dir / metadata_path.name[:-5]
             if _legacy_covers(candidate, requested, units, trials):

@@ -10,6 +10,32 @@ label-shuffle null strategy.
 - [Baseline and orthogonal stimulus projections](baseline_projection_analysis.md)
 - [Catch–target separation and paired stimulus/context T25](catch_target_analysis.md)
 
+## Naive sessions
+
+Select the context-naive cohort with `--session_type naive`. From this repository:
+
+```bash
+python code/run_capsule.py --datacube_version v0.0.305 \
+  --session_type naive --comparison_set context \
+  --output_dir_name v305_naive_context
+```
+
+Add `--cache_only true` to prepare spike inputs first. The default remains
+`--session_type brainwide`. Naive selection uses the datacube's published
+engagement filter (at least four blocks with at least 10 contingent rewards).
+The pipeline requires an engaged block of each context in each fixed three-block
+fold, using `good_block_min_contingent_rewards` (default 10), without a d-prime
+requirement. `good_block_dprime_threshold` applies only to brainwide runs.
+Unit QC, the complete alternating six-block design, observation-window checks,
+unit/trial-count thresholds, and condition definitions remain in effect.
+
+Cohort selection is recorded in spike-cache and analysis metadata. Naive caches
+are separate; existing caches without a cohort field are treated as brainwide.
+Omit a brainwide `input_dir_name` when switching cohorts and use a distinct
+output name. Areas with fewer than `min_units_across_sessions` eligible units
+(default 500) are skipped; lower that threshold explicitly for smaller populations
+if needed. Values in `parameters.json` take precedence over CLI options.
+
 ## Arbitrary unit populations
 
 The pipeline supports named lists of full datacube `unit_id` strings, including

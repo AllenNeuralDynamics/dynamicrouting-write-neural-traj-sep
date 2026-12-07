@@ -106,6 +106,7 @@ class OptionalDecoderTests(unittest.TestCase):
         self.assertEqual(prepared['is_decoder_correct'].to_list(), [False] * 3)
 
     def test_disabled_slots_keep_historical_output_ids(self):
+        self.params.comparison_set = 'context'
         self.assertEqual(set(pipeline.integer_to_condition), {0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 14})
         visual = pipeline.integer_to_condition[3]
         self.assertIn('is_vis_target', visual[0])

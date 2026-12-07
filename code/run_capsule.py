@@ -99,6 +99,9 @@ CATCH_COMPARISONS = {
 class Params(pydantic_settings.BaseSettings):
     input_dir_name: str | None = None
     datacube_version: str | None = None
+    session_type: Literal['brainwide', 'naive'] = pydantic.Field(
+        'brainwide', description='Cohort: naive uses engagement without a d-prime requirement.'
+    )
     cache_only: bool = pydantic.Field(False, exclude=True)
     session_workers: int = pydantic.Field(default_factory=lambda: min(4, os.cpu_count() or 1),
                                          ge=1, exclude=True)
@@ -167,16 +170,18 @@ class Params(pydantic_settings.BaseSettings):
 def sessions_with_good_fold_coverage(
     trials: pl.DataFrame, performance: pl.DataFrame, params: Params
 ) -> list[str]:
-    """Return sessions with a good block of each context in both fixed folds.
+    """Return sessions with an eligible block of each context in both fixed folds.
 
     This is a session-level eligibility check. It does not remove any trials or blocks
-    from sessions that pass.
+    from sessions that pass. Naive sessions require engagement only; brainwide
+    sessions additionally require the configured cross-modality d-prime.
     """
     good_blocks_by_session: dict[str, set[int]] = {}
     good_block_rows = (
         performance
         .filter(
-            pl.col('cross_modality_dprime') >= params.good_block_dprime_threshold,
+            (pl.col('cross_modality_dprime') >= params.good_block_dprime_threshold)
+            if params.session_type == 'brainwide' else pl.lit(True),
             pl.col('n_contingent_rewards')
             >= params.good_block_min_contingent_rewards,
         )
@@ -640,7 +645,9 @@ def write_trajectory_separation_for_population(
                              'or skip_existing=False to recompute with matching settings')
         if params.skip_existing and manifest_path.exists():
             # JSON roundtrip normalizes integer keys in the historical ID map.
-            if json.loads(manifest_path.read_text()) != json.loads(json.dumps(manifest)):
+            previous_manifest = json.loads(manifest_path.read_text())
+            previous_manifest.get('params', {}).setdefault('session_type', 'brainwide')
+            if previous_manifest != json.loads(json.dumps(manifest)):
                 raise ValueError('Catch analysis settings changed; use a new output directory or skip_existing=False')
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
 
@@ -822,10 +829,14 @@ def prepare_inputs(params: Params):
         settings = read_settings(PSTH_DIR / params.input_dir_name)
         if params.datacube_version and normalize_version(params.datacube_version) != settings.datacube_version:
             raise ValueError('Explicit datacube_version does not match the selected spike cache')
+        if params.session_type != settings.session_type:
+            raise ValueError('session_type does not match the selected spike cache; '
+                             'omit input_dir_name to build a cache for this cohort')
     else:
         settings = SpikeSettings(
             params.datacube_version or latest_datacube_version(), pre=params.psth_pre_s,
             post=params.psth_post_s, bin_size_s=params.psth_bin_size_s,
+            session_type=params.session_type,
         )
     params.datacube_version = settings.datacube_version
     # Record effective settings, including those supplied by an explicit legacy cache.
@@ -833,7 +844,7 @@ def prepare_inputs(params: Params):
     params.psth_bin_size_s = settings.bin_size_s
     with dr_datacube.config.override(version=settings.datacube_version,
                                     use_cache=params.datacube_use_cache, anon=params.datacube_anon):
-        trials, performance, units = load_source_tables()
+        trials, performance, units = load_source_tables(session_type=params.session_type)
         root = ensure_spike_cache(
             settings, trials, units, cache_dir=PSTH_DIR, input_dir_name=params.input_dir_name,
             areas=params.areas_to_process, unit_groups=params.unit_groups,
@@ -845,7 +856,7 @@ def prepare_inputs(params: Params):
 
 def main(params: Params | None = None):
     params = params if params is not None else Params()
-    print(f'Preparing spike inputs for datacube {params.datacube_version or "latest"}')
+    print(f'Preparing {params.session_type} spike inputs for datacube {params.datacube_version or "latest"}')
     psth_root, psth_params_json, trials, performance = prepare_inputs(params)
     print(f'Datacube {params.datacube_version}; spike cache: {psth_root}')
     if params.cache_only:
@@ -891,7 +902,9 @@ def main(params: Params | None = None):
     traj_params_json_path = NEURAL_TRAJ_DIR / f'{params.output_dir_name}.json'
     current_metadata = json.loads(json.dumps(psth_params_json | params.model_dump()))
     if params.skip_existing and traj_params_json_path.exists():
-        if json.loads(traj_params_json_path.read_text()) != current_metadata:
+        previous_metadata = json.loads(traj_params_json_path.read_text())
+        previous_metadata.setdefault('session_type', 'brainwide')
+        if previous_metadata != current_metadata:
             raise ValueError('Trajectory input/settings changed; use a new output_dir_name '
                              'or skip_existing=False to recompute')
     traj_params_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -903,7 +916,7 @@ def main(params: Params | None = None):
     )
     trials = trials.filter(pl.col('session_id').is_in(eligible_sessions))
     print(
-        "Good-block fold coverage: retained "
+        f"{'Engaged' if params.session_type == 'naive' else 'Good'}-block fold coverage: retained "
         f"{len(eligible_sessions)}/{n_sessions_before_block_filter} sessions"
     )
 
